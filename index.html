@@ -715,6 +715,20 @@
             scannerStatus.hidden = !message;
         }
 
+        async function enableContinuousFocus(track) {
+            try {
+                if (!track.getCapabilities?.()?.focusMode?.includes('continuous') ||
+                    track.getSettings?.()?.focusMode === 'continuous') return;
+                const constraints = track.getConstraints();
+                await track.applyConstraints({
+                    ...constraints,
+                    advanced: [...(constraints.advanced || []), { focusMode: 'continuous' }]
+                });
+            } catch (error) {
+                console.debug('继续使用摄像头默认对焦设置', error);
+            }
+        }
+
         const startLabel = startBtn.innerHTML;
 
         function stopCamera(message = '') {
@@ -773,6 +787,7 @@
                 startBtn.style.display = 'none';
                 stopBtn.style.display = 'flex';
                 photoBtn.style.display = 'flex';
+                enableContinuousFocus(track);
                 resetIdleTimer();
                 scanFrame(run);
             } catch (error) {
