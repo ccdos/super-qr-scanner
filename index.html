@@ -4,9 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>极速扫码器</title>
-    <!-- 引入开源的高效扫码库 -->
-    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-    <!-- 补充识别 Micro QR / MicroPDF417；WASM 由该版本的库按需加载 -->
+    <!-- ZXing-C++ 解码器 -->
+    <link rel="preload" href="https://fastly.jsdelivr.net/npm/zxing-wasm@3.1.4/dist/reader/zxing_reader.wasm" as="fetch" crossorigin>
     <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.4/dist/iife/reader/index.js"></script>
     <!-- 引入现代化字体 -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
@@ -61,11 +60,10 @@
             align-items: center;
         }
         
-        /* 强制视频填满并裁剪，避免变形 */
         #reader video {
-            width: 100% !important;
-            height: 100% !important;
-            object-fit: cover !important;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
         }
 
         /* 操作按钮遮罩层 */
@@ -80,17 +78,28 @@
             z-index: 20;
         }
 
-        #supplemental-status {
+        .scanner-options {
             position: absolute;
             top: 12px;
             right: 12px;
+            left: 12px;
             z-index: 20;
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 8px;
+        }
+
+        #scan-mode, #scanner-status {
             color: #fff;
-            background: rgba(0, 0, 0, 0.7);
+            background: rgba(30, 41, 59, 0.9);
             padding: 6px 10px;
             border-radius: 8px;
             font-size: 12px;
-            display: none;
+        }
+
+        #scan-mode {
+            border: 1px solid rgba(255, 255, 255, 0.3);
         }
 
         button {
@@ -239,6 +248,7 @@
         .result-text {
             font-size: 15px;
             line-height: 1.5;
+            white-space: pre-wrap;
             user-select: text; /* 允许长按选择文字 */
         }
 
@@ -326,18 +336,21 @@
             opacity: 0.5;
         }
 
-        /* 覆盖 html5-qrcode 默认的丑陋边框 */
-        #reader__scan_region {
-            background: #000;
-        }
     </style>
 </head>
 <body>
 
     <!-- 上半部分：摄像头视图 -->
     <div id="top-half">
-        <div id="reader"></div>
-        <div id="supplemental-status" role="status"></div>
+        <div id="reader"><video id="camera-preview" autoplay muted playsinline></video></div>
+        <div class="scanner-options">
+            <select id="scan-mode" aria-label="识别模式">
+                <option value="auto">自动（二维优先）</option>
+                <option value="matrix">仅二维</option>
+                <option value="linear">仅一维条码</option>
+            </select>
+            <div id="scanner-status" role="status" hidden></div>
+        </div>
         <div class="controls-overlay">
             <button id="start-btn" class="primary">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
@@ -374,9 +387,6 @@
     </div>
 
     <script>
-        // 初始化 HTML5 扫码实例
-        const html5QrCode = new Html5Qrcode("reader");
-        
         // DOM 元素引用
         const resultList = document.getElementById('result-list');
         const emptyState = document.getElementById('empty-state');
@@ -385,72 +395,108 @@
         const stopBtn = document.getElementById('stop-btn');
         const photoBtn = document.getElementById('photo-btn');
         const clearBtn = document.getElementById('clear-btn');
-        const supplementalStatus = document.getElementById('supplemental-status');
+        const video = document.getElementById('camera-preview');
+        const scanMode = document.getElementById('scan-mode');
+        const scannerStatus = document.getElementById('scanner-status');
+        const decoder = window.ZXingWASM;
+        const frameCanvas = document.createElement('canvas');
+        const frameContext = frameCanvas.getContext('2d', { willReadFrequently: true });
+        const QR_OPTIONS = {
+            formats: ['QRCode'],
+            textMode: 'Plain',
+            tryHarder: true,
+            tryRotate: true,
+            tryInvert: true,
+            returnErrors: true,
+            maxNumberOfSymbols: 2
+        };
+        const MATRIX_OPTIONS = {
+            formats: ['DataMatrix', 'Aztec', 'PDF417', 'MaxiCode'],
+            textMode: 'Plain',
+            maxNumberOfSymbols: 1
+        };
+        const LINEAR_OPTIONS = {
+            formats: ['AllLinear'],
+            textMode: 'Plain',
+            maxNumberOfSymbols: 1
+        };
+        let cameraStream = null;
+        let cameraRun = 0;
+        let scanTimer = null;
+        let lastFrameTime = -1;
+        let linearCandidate = null;
 
-        // html5-qrcode 不识别这两种微型码；从同一摄像头画面低频补扫。
-        const SUPPLEMENTAL_FORMATS = ['MicroQRCode', 'MicroPDF417'];
-        const supplementalCanvas = document.createElement('canvas');
-        const supplementalContext = supplementalCanvas.getContext('2d', { willReadFrequently: true });
-        let supplementalActive = false;
-        let supplementalTimer = null;
-        let supplementalGeneration = 0;
+        // 页面打开即预热 WASM，首张标签进入画面时无需再发起下载。
+        decoder?.prepareZXingModule({ fireImmediately: true }).catch(() => {
+            decoder.purgeZXingModule();
+        });
 
-        function stopSupplementalScanning() {
-            supplementalActive = false;
-            supplementalGeneration++;
-            if (supplementalTimer) clearTimeout(supplementalTimer);
-            supplementalTimer = null;
-            supplementalStatus.style.display = 'none';
+        async function readFrame(frame, mode) {
+            if (mode !== 'linear') {
+                const qrCodes = await decoder.readBarcodes(frame, QR_OPTIONS);
+                const qr = qrCodes.find(result => result.isValid && result.text);
+                // QR 已定位但校验失败时，避免把其中一段当成一维条码。
+                if (qr || qrCodes.some(result => result.symbology === 'QRCode' && result.error)) {
+                    return { match: qr, confirm: false };
+                }
+
+                const results = await decoder.readBarcodes(frame, MATRIX_OPTIONS);
+                const match = results.find(result => result.isValid && result.text);
+                if (match || mode === 'matrix') {
+                    return { match, confirm: false };
+                }
+            }
+
+            const results = await decoder.readBarcodes(frame, LINEAR_OPTIONS);
+            return {
+                match: results.find(result => result.isValid && result.text),
+                confirm: mode === 'auto'
+            };
         }
 
-        async function scanSupplementalFrame() {
-            if (!supplementalActive || !html5QrCode.isScanning) return;
-            const generation = supplementalGeneration;
+        async function scanFrame(run) {
+            if (run !== cameraRun) return;
             try {
-                const video = document.querySelector('#reader video');
-                if (video && video.readyState >= 2 && video.videoWidth && video.videoHeight) {
-                    supplementalCanvas.width = video.videoWidth;
-                    supplementalCanvas.height = video.videoHeight;
-                    supplementalContext.drawImage(video, 0, 0);
-                    const frame = supplementalContext.getImageData(
-                        0, 0, supplementalCanvas.width, supplementalCanvas.height);
-                    const results = await window.ZXingWASM.readBarcodes(frame, {
-                        formats: SUPPLEMENTAL_FORMATS,
-                        tryHarder: true,
-                        maxNumberOfSymbols: 1
-                    });
-                    if (!supplementalActive || generation !== supplementalGeneration) return;
-                    const match = results.find(result => result.text && result.format);
-                    if (match) {
-                        addResult(match.text, {
-                            result: { format: { formatName: match.format } },
-                            supplemental: true
-                        });
+                if (video.readyState >= 2 && video.videoWidth && video.videoHeight &&
+                    video.currentTime !== lastFrameTime) {
+                    lastFrameTime = video.currentTime;
+                    const { videoWidth: width, videoHeight: height } = video;
+                    if (frameCanvas.width !== width || frameCanvas.height !== height) {
+                        frameCanvas.width = width;
+                        frameCanvas.height = height;
+                    }
+                    frameContext.drawImage(video, 0, 0);
+                    const mode = scanMode.value;
+                    const { match, confirm } = await readFrame(
+                        frameContext.getImageData(0, 0, width, height), mode);
+                    if (run !== cameraRun) return;
+                    if (mode === scanMode.value) {
+                        const confirmed = !confirm || (match &&
+                            linearCandidate?.format === match.format &&
+                            linearCandidate.text === match.text);
+                        linearCandidate = confirm ? match : null;
+                        if (match && confirmed) {
+                            addResult(match.text, {
+                                result: { format: { formatName: match.format } },
+                                rotation: match.rotation,
+                                position: match.position
+                            });
+                        }
                     }
                 }
             } catch (error) {
-                if (generation !== supplementalGeneration) return;
-                console.error('微型码补充识别失败', error);
-                stopSupplementalScanning();
-                supplementalStatus.textContent = '微型码识别不可用';
-                supplementalStatus.style.display = 'block';
+                if (run !== cameraRun) return;
+                console.error('解码失败', error);
+                decoder.purgeZXingModule();
+                stopCamera('解码器加载失败，请重试。');
                 return;
             }
-            if (supplementalActive && generation === supplementalGeneration) {
-                supplementalTimer = setTimeout(scanSupplementalFrame, 500);
-            }
+            scanTimer = setTimeout(() => scanFrame(run), 100);
         }
 
-        function startSupplementalScanning() {
-            if (!window.ZXingWASM || !supplementalContext) {
-                supplementalStatus.textContent = '微型码识别不可用';
-                supplementalStatus.style.display = 'block';
-                return;
-            }
-            supplementalStatus.style.display = 'none';
-            supplementalActive = true;
-            scanSupplementalFrame();
-        }
+        scanMode.addEventListener('change', () => {
+            linearCandidate = null;
+        });
         
         // 状态管理与本地存储
         const STORAGE_KEY = 'qr_scan_history';
@@ -473,26 +519,23 @@
 
         function resetIdleTimer() {
             if (idleTimer) clearTimeout(idleTimer);
-            if (html5QrCode.isScanning) {
+            if (cameraStream) {
                 idleTimer = setTimeout(() => {
-                    if (html5QrCode.isScanning) {
-                        alert("长时间未操作，为节省电量已自动关闭摄像头。");
-                        stopBtn.click(); // 触发停止逻辑
-                    }
+                    stopCamera('长时间未操作，摄像头已关闭。');
                 }, IDLE_TIMEOUT);
             }
         }
 
         // 页面切换到后台自动关闭摄像头
         document.addEventListener('visibilitychange', () => {
-            if (document.hidden && html5QrCode.isScanning) {
-                stopBtn.click();
+            if (document.hidden && (cameraStream || startBtn.disabled)) {
+                stopCamera();
             }
         });
 
         // 触摸屏幕重置倒计时
         document.addEventListener('touchstart', () => {
-            if (html5QrCode.isScanning) resetIdleTimer();
+            if (cameraStream) resetIdleTimer();
         }, { passive: true });
 
         // 生成简易提示音 (Web Audio API) 替代外部文件加载，提高离线可用性
@@ -517,60 +560,48 @@
             }
         }
 
-        // 切换详情显示
-        window.toggleDetails = function(element) {
-            const details = element.querySelector('.result-details');
-            if(details) {
-                details.classList.toggle('show');
-            }
-        };
-
         // 渲染单条记录到界面
-        function renderItem(text, decodedResult, timeStr, prepend = true) {
-            if(emptyState) emptyState.style.display = 'none';
-            
+        function renderItem(text, decodedResult, timeStr) {
+            emptyState.style.display = 'none';
             const item = document.createElement('div');
-            item.className = `result-item`;
-            
-            const safeText = text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-            const jsSafeText = text.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-            
-            let resultDetailsHtml = '';
-            let formatBadgeHtml = '';
-            if (decodedResult) {
-                try {
-                    const formatName = decodedResult?.result?.format?.formatName || decodedResult?.formatName; // 兼容历史数据
-                    if (formatName) {
-                        formatBadgeHtml = `<div class="format-badge">${formatName}</div>`;
-                    }
-                    const jsonStr = JSON.stringify(decodedResult, null, 2);
-                    const safeJsonStr = jsonStr.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-                    resultDetailsHtml = `<div class="result-details" onclick="event.stopPropagation()"><pre>${safeJsonStr}</pre></div>`;
-                } catch (e) {
-                    console.error("Format result error", e);
-                }
-            }
-            
-            item.setAttribute('onclick', 'toggleDetails(this)');
-
+            item.className = 'result-item';
             item.innerHTML = `
-                <div class="result-text">${safeText}</div>
-                ${formatBadgeHtml}
-                ${resultDetailsHtml}
-                <div class="result-footer" onclick="event.stopPropagation()">
+                <div class="result-text"></div>
+                <div class="result-footer">
                     <div class="result-time">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-                        ${timeStr}
+                        <span></span>
                     </div>
-                    <button class="copy-btn" onclick="copyText('${jsSafeText}', this); event.stopPropagation();">复制</button>
+                    <button class="copy-btn">复制</button>
                 </div>
             `;
-            
-            if(prepend) {
-                resultList.prepend(item);
-            } else {
-                resultList.appendChild(item);
+
+            const footer = item.querySelector('.result-footer');
+            item.querySelector('.result-text').textContent = text;
+            footer.querySelector('span').textContent = timeStr;
+            footer.addEventListener('click', event => event.stopPropagation());
+            const copyBtn = footer.querySelector('.copy-btn');
+            copyBtn.addEventListener('click', () => copyText(text, copyBtn));
+
+            if (decodedResult) {
+                const formatName = decodedResult?.result?.format?.formatName || decodedResult?.formatName;
+                if (formatName) {
+                    const badge = document.createElement('div');
+                    badge.className = 'format-badge';
+                    badge.textContent = formatName;
+                    footer.before(badge);
+                }
+                const details = document.createElement('div');
+                details.className = 'result-details';
+                const pre = document.createElement('pre');
+                pre.textContent = JSON.stringify(decodedResult, null, 2);
+                details.append(pre);
+                footer.before(details);
+                details.addEventListener('click', event => event.stopPropagation());
+                item.addEventListener('click', () => details.classList.toggle('show'));
             }
+
+            resultList.prepend(item);
         }
 
         // 页面加载时恢复历史记录
@@ -585,7 +616,7 @@
                 if (!fakeDecodedResult && record.formatName) {
                     fakeDecodedResult = { formatName: record.formatName };
                 }
-                renderItem(record.text, fakeDecodedResult, record.timeStr, true);
+                renderItem(record.text, fakeDecodedResult, record.timeStr);
             }
         }
         
@@ -612,25 +643,22 @@
             countBadge.innerText = scanCount;
             resetIdleTimer(); 
 
-            renderItem(text, decodedResult, timeStr, true);
+            renderItem(text, decodedResult, timeStr);
             
             playBeep();
             if (navigator.vibrate) navigator.vibrate(50);
         }
 
         // 复制文本到剪贴板
-        window.copyText = function(text, btnElement) {
-            // 恢复被转义的引号用于复制
-            const decodedText = text.replace(/&quot;/g, '"');
-            
+        function copyText(text, btnElement) {
             if (navigator.clipboard && window.isSecureContext) {
-                navigator.clipboard.writeText(decodedText).then(() => {
+                navigator.clipboard.writeText(text).then(() => {
                     showCopySuccess(btnElement);
-                }).catch(err => {
-                    fallbackCopyTextToClipboard(decodedText, btnElement);
+                }).catch(() => {
+                    fallbackCopyTextToClipboard(text, btnElement);
                 });
             } else {
-                fallbackCopyTextToClipboard(decodedText, btnElement);
+                fallbackCopyTextToClipboard(text, btnElement);
             }
         }
 
@@ -682,76 +710,83 @@
             }
         });
 
-        // 动态计算扫描框大小
-        function getQrBox() {
-            const width = window.innerWidth;
-            const height = document.getElementById('top-half').clientHeight;
-            const minEdge = Math.min(width, height);
-            // 扫描框为最短边的 70%，但不超过 300px
-            const qrboxSize = Math.min(Math.floor(minEdge * 0.7), 300);
-            return { width: qrboxSize, height: qrboxSize };
+        function showScannerStatus(message) {
+            scannerStatus.textContent = message;
+            scannerStatus.hidden = !message;
+        }
+
+        const startLabel = startBtn.innerHTML;
+
+        function stopCamera(message = '') {
+            cameraRun++;
+            clearTimeout(scanTimer);
+            clearTimeout(idleTimer);
+            cameraStream?.getTracks().forEach(track => track.stop());
+            cameraStream = null;
+            video.srcObject = null;
+            lastFrameTime = -1;
+            linearCandidate = null;
+            stopBtn.style.display = 'none';
+            photoBtn.style.display = 'none';
+            startBtn.style.display = 'flex';
+            startBtn.disabled = false;
+            startBtn.innerHTML = startLabel;
+            showScannerStatus(message);
         }
 
         // 开启摄像头
-        startBtn.addEventListener('click', () => {
+        startBtn.addEventListener('click', async () => {
+            if (!navigator.mediaDevices?.getUserMedia) {
+                showScannerStatus('摄像头需要 HTTPS 或 localhost。');
+                return;
+            }
+            if (!decoder || !frameContext) {
+                showScannerStatus('解码器未加载，请刷新页面后重试。');
+                return;
+            }
+            const run = ++cameraRun;
+            showScannerStatus('');
             startBtn.disabled = true;
-            startBtn.innerHTML = '启动中...';
-
-            // 优先使用后置摄像头
-            const config = { 
-                fps: 10, 
-                qrbox: getQrBox,
-                aspectRatio: window.innerWidth / document.getElementById('top-half').clientHeight
-            };
-
-            html5QrCode.start(
-                { facingMode: "environment" }, 
-                config,
-                (decodedText, decodedResult) => {
-                    addResult(decodedText, decodedResult);
-                },
-                (errorMessage) => {
-                    // 解析失败时持续触发，静默忽略即可
+            startBtn.textContent = '启动中…';
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: false,
+                    video: {
+                        facingMode: { ideal: 'environment' },
+                        width: { ideal: 1920 },
+                        height: { ideal: 1080 }
+                    }
+                });
+                if (run !== cameraRun) {
+                    stream.getTracks().forEach(track => track.stop());
+                    return;
                 }
-            ).then(() => {
+                cameraStream = stream;
+                const track = stream.getVideoTracks()[0];
+                track.addEventListener('ended', () => {
+                    if (run === cameraRun) stopCamera('摄像头已断开，请重新开启。');
+                }, { once: true });
+                video.srcObject = stream;
+                await video.play();
+                if (run !== cameraRun) return;
+
                 startBtn.style.display = 'none';
-                startBtn.disabled = false;
-                startBtn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> 继续扫码';
                 stopBtn.style.display = 'flex';
                 photoBtn.style.display = 'flex';
-                resetIdleTimer(); // 开启时启动倒计时
-                startSupplementalScanning();
-            }).catch((err) => {
-                startBtn.disabled = false;
-                startBtn.innerHTML = '开启失败,重试';
-                alert("无法启动摄像头，请确保：\n1. 授予了摄像头权限\n2. 网址是 HTTPS 协议（或 localhost）\n详细错误: " + err);
-            });
+                resetIdleTimer();
+                scanFrame(run);
+            } catch (error) {
+                if (run !== cameraRun) return;
+                console.error('无法启动摄像头', error);
+                stopCamera('无法开启摄像头，请检查权限后重试。');
+            }
         });
 
-        // 停止摄像头
-        stopBtn.addEventListener('click', () => {
-            stopBtn.disabled = true;
-            photoBtn.disabled = true;
-            stopSupplementalScanning();
-            html5QrCode.stop().then(() => {
-                if (idleTimer) clearTimeout(idleTimer); // 关闭倒计时
-                stopBtn.style.display = 'none';
-                stopBtn.disabled = false;
-                photoBtn.style.display = 'none';
-                photoBtn.disabled = false;
-                startBtn.style.display = 'flex';
-            }).catch(err => {
-                console.error("停止摄像头失败", err);
-                stopBtn.disabled = false;
-                photoBtn.disabled = false;
-                if (html5QrCode.isScanning) startSupplementalScanning();
-            });
-        });
+        stopBtn.addEventListener('click', () => stopCamera());
 
         // 拍照功能
         photoBtn.addEventListener('click', () => {
-            const video = document.querySelector('#reader video');
-            if (!video) return;
+            if (!video.videoWidth || !video.videoHeight) return;
 
             // 闪光灯特效
             const topHalf = document.getElementById('top-half');
@@ -789,14 +824,6 @@
                 flash.style.opacity = '0';
                 setTimeout(() => flash.remove(), 300);
             }, 50);
-        });
-        
-        // 监听窗口大小变化（比如手机旋转），可能需要调整扫描框
-        window.addEventListener('resize', () => {
-            if (html5QrCode.isScanning) {
-                // html5-qrcode 在扫描中动态调整大小会有闪烁，这里暂不强制重启
-                // 如果出现严重变形，可以考虑在这里先 stop() 再 start()
-            }
         });
     </script>
 </body>
