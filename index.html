@@ -425,6 +425,9 @@
         let scanTimer = null;
         let lastFrameTime = -1;
         let linearCandidate = null;
+        const SAME_CODE_GAP = 600;
+        let lastCameraText = null;
+        let lastCameraSeenAt = 0;
 
         // 页面打开即预热 WASM，首张标签进入画面时无需再发起下载。
         decoder?.prepareZXingModule({ fireImmediately: true }).catch(() => {
@@ -476,11 +479,12 @@
                             linearCandidate.text === match.text);
                         linearCandidate = confirm ? match : null;
                         if (match && confirmed) {
-                            addResult(match.text, {
-                                result: { format: { formatName: match.format } },
-                                rotation: match.rotation,
-                                position: match.position
-                            });
+                            const now = performance.now();
+                            const newPresentation = match.text !== lastCameraText ||
+                                now - lastCameraSeenAt >= SAME_CODE_GAP;
+                            lastCameraText = match.text;
+                            lastCameraSeenAt = now;
+                            if (newPresentation) addResult(match);
                         }
                     }
                 }
@@ -497,15 +501,14 @@
         scanMode.addEventListener('change', () => {
             linearCandidate = null;
         });
+
         
         // 状态管理与本地存储
         const STORAGE_KEY = 'qr_scan_history';
         const MAX_HISTORY = 50;
         let scanHistory = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
         
-        let lastScannedText = null; // 用于记录上一次扫码结果，避免连续重复
         let scanCount = 0;
-        let lastScanTime = 0;
         
         function saveHistory() {
             try {
@@ -623,30 +626,31 @@
         loadHistory();
 
         // 添加结果到列表
-        function addResult(text, decodedResult) {
-            const now = Date.now();
-            if (now - lastScanTime < 1000) return;
-            if (text === lastScannedText) return;
-            
-            lastScanTime = now;
-            lastScannedText = text;
-            
+        function addResult({ text, format: formatName, rotation, position }) {
+            resetIdleTimer();
+            if (scanHistory.some(record => record.text === text)) {
+                showScannerStatus('已扫描过 · 重复码', 2000);
+                return false;
+            }
+
+            const decodedResult = { result: { format: { formatName } }, rotation, position };
             const timeStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
             
             // 更新本地存储
-            const formatName = decodedResult?.result?.format?.formatName;
             scanHistory.unshift({ text, formatName, decodedResult, timeStr });
-            if (scanHistory.length > MAX_HISTORY) scanHistory.pop();
+            if (scanHistory.length > MAX_HISTORY) {
+                scanHistory.pop();
+                resultList.lastElementChild.remove();
+            }
             saveHistory();
 
             scanCount = scanHistory.length;
             countBadge.innerText = scanCount;
-            resetIdleTimer(); 
-
             renderItem(text, decodedResult, timeStr);
             
             playBeep();
             if (navigator.vibrate) navigator.vibrate(50);
+            return true;
         }
 
         // 复制文本到剪贴板
@@ -699,7 +703,7 @@
         clearBtn.addEventListener('click', () => {
             if(scanCount === 0) return;
             if(confirm('确定要清空所有扫码记录吗？')) {
-                lastScannedText = null;
+                lastCameraText = null;
                 scanCount = 0;
                 scanHistory = [];
                 saveHistory();
@@ -710,9 +714,13 @@
             }
         });
 
-        function showScannerStatus(message) {
+        let scannerStatusTimer = null;
+
+        function showScannerStatus(message, duration = 0) {
+            clearTimeout(scannerStatusTimer);
             scannerStatus.textContent = message;
             scannerStatus.hidden = !message;
+            if (duration) scannerStatusTimer = setTimeout(() => showScannerStatus(''), duration);
         }
 
         async function enableContinuousFocus(track) {
@@ -740,6 +748,7 @@
             video.srcObject = null;
             lastFrameTime = -1;
             linearCandidate = null;
+            lastCameraText = null;
             stopBtn.style.display = 'none';
             photoBtn.style.display = 'none';
             startBtn.style.display = 'flex';
